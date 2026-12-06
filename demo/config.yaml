@@ -1,0 +1,59 @@
+# demo/config.yaml
+# 发件方原始配置（含敏感字段）。
+#
+# 结构设计用于演示脱敏语义：
+#   * database_defaults / api_defaults 是敏感“声明”的实际所在；
+#   * defaults 通过嵌套 << 合并它们，staging/production 再通过
+#     <<: *defaults 继承 defaults —— 敏感值只声明一次，所有继承位置
+#     （以及别名访问同一容器的位置）在脱敏后都会看到 [REDACTED]；
+#   * timeout_seconds 是一处非敏感默认值：验收方在副本里改这一处，
+#     staging/production 的继承值会一起更新；
+#   * servers 是列表，路径用非负整数下标；
+#   * support_email 与其别名 backup_contact 共用同一个标量锚点，
+#     只脱敏 support_email 这一声明时，backup_contact 保持原值。
+
+version: 1
+
+database_defaults: &db_defaults
+  host: db.internal
+  port: 5432
+  user: app_user
+  password: "db-p@ssw0rd"          # 敏感声明 A（被多条路径指向，只换一次）
+
+api_defaults: &api_defaults
+  base_url: https://api.example.com
+  key: sk-live-9f8e7d6c            # 敏感声明 B
+  token: tkn_abcdef123456         # 敏感声明 C
+
+defaults: &defaults
+  region: cn-east
+  timeout_seconds: 30              # 非敏感默认值（副本改 30 -> 60 演示联动）
+  database:
+    <<: *db_defaults
+  api:
+    <<: *api_defaults
+
+staging:
+  <<: *defaults
+
+production:
+  <<: *defaults
+  region: cn-north
+
+admin_token: "root-admin-token-777"   # 敏感声明 D（顶层标量）
+
+servers:
+  - name: web-1
+    ssh:
+      user: deploy
+      private_key: |
+        -----BEGIN PRIVATE KEY-----
+        FAKE-CONTENT-WEB-1
+        -----END PRIVATE KEY-----
+  - name: web-2
+    ssh:
+      user: deploy
+      private_key: "fake-private-key-web-2"
+
+support_email: &support_email ops@example.com   # 敏感声明 E（标量锚点）
+backup_contact: *support_email                  # 另一声明共用同一标量别名，保持原值

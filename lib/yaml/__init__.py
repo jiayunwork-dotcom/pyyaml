@@ -15,6 +15,15 @@ try:
 except ImportError:
     __with_libyaml__ = False
 
+# Redaction extension (yaml.safe_dump(redact_paths=...) /
+# yaml.safe_load(require_redacted=...)); the wrapper functions below branch
+# on the new keyword arguments and delegate to this module.
+from .redact import (  # noqa: E402
+    REDACTED_VALUE as REDACTED_VALUE,
+    redact_dump,
+    verify_redacted_load,
+)
+
 import io
 
 #------------------------------------------------------------------------------
@@ -114,14 +123,23 @@ def full_load_all(stream):
     """
     return load_all(stream, FullLoader)
 
-def safe_load(stream):
+def safe_load(stream, require_redacted=None):
     """
     Parse the first YAML document in a stream
     and produce the corresponding Python object.
 
     Resolve only basic YAML tags. This is known
     to be safe for untrusted input.
+
+    If ``require_redacted`` is a non-empty tuple of paths, the single YAML
+    document is first validated and every path must resolve to a declaration
+    whose value is the string ``[REDACTED]``; otherwise ``YAMLError`` is
+    raised.  When the argument is omitted or ``None`` the ordinary
+    ``safe_load`` behavior is unchanged.
     """
+    if require_redacted is not None:
+        from .redact import verify_redacted_load
+        return verify_redacted_load(stream, require_redacted)
     return load(stream, SafeLoader)
 
 def safe_load_all(stream):
@@ -260,12 +278,26 @@ def safe_dump_all(documents, stream=None, **kwds):
     """
     return dump_all(documents, stream, Dumper=SafeDumper, **kwds)
 
-def safe_dump(data, stream=None, **kwds):
+def safe_dump(data, stream=None, redact_paths=None, **kwds):
     """
     Serialize a Python object into a YAML stream.
     Produce only basic YAML tags.
     If stream is None, return the produced string instead.
+
+    Extension: when ``redact_paths`` is a non-empty tuple of paths, ``data``
+    is interpreted as a YAML *string* (the source document).  The document is
+    validated, the declaration selected by each path is replaced with the
+    string ``[REDACTED]`` (merge/alias structure and anchors are preserved),
+    and the redacted YAML text is returned.  With ``stream`` given as a text
+    stream the text is written there and ``None`` is returned; on any
+    validation/path failure nothing is written to ``stream``.
+
+    When ``redact_paths`` is omitted or ``None`` the ordinary ``safe_dump``
+    behavior for Python objects is unchanged.
     """
+    if redact_paths is not None:
+        from .redact import redact_dump
+        return redact_dump(data, redact_paths, stream=stream)
     return dump_all([data], stream, Dumper=SafeDumper, **kwds)
 
 def add_implicit_resolver(tag, regexp, first=None,
