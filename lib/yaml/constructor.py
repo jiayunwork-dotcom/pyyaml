@@ -10,6 +10,7 @@ __all__ = [
 
 from .error import *
 from .nodes import *
+from .budget import check_expanded_budget
 
 import collections.abc, datetime, base64, binascii, re, sys, types
 
@@ -26,6 +27,10 @@ class BaseConstructor:
         self.recursive_objects = {}
         self.state_generators = []
         self.deep_construct = False
+        # Expanded-node budget enforced on each composed document before
+        # any constructor runs (None = unlimited).  SafeLoader accepts and
+        # validates a ``max_expanded_nodes`` argument and stores it here.
+        self.max_expanded_nodes = None
 
     def check_data(self):
         # If there are more documents available?
@@ -52,6 +57,11 @@ class BaseConstructor:
         return None
 
     def construct_document(self, node):
+        # Budget enforcement must happen before construct_object() so a
+        # rejected document never invokes a registered YAML constructor
+        # and never returns data.
+        if self.max_expanded_nodes is not None:
+            check_expanded_budget(node, self.max_expanded_nodes)
         data = self.construct_object(node)
         while self.state_generators:
             state_generators = self.state_generators

@@ -17,11 +17,13 @@
 | 路径 | 作用 |
 | --- | --- |
 | `lib/yaml/redact.py` | 核心实现：路径校验、单文档组合、文档约束校验、合并感知的声明解析、声明槽位替换、节点图序列化、验收检查 |
-| `lib/yaml/__init__.py` | 在 `safe_dump` / `safe_load` 上接线 `redact_paths` / `require_redacted`（无新参数时走原逻辑） |
+| `lib/yaml/budget.py` | 展开节点预算核心：参数校验（`validate_budget`）与共享计数（`check_expanded_budget` / `count_expanded_nodes`），读写两侧同一套规则 |
+| `lib/yaml/__init__.py` | 在 `safe_dump` / `safe_load` / `safe_load_all` 上接线 `redact_paths` / `require_redacted` / `max_expanded_nodes`（无新参数时走原逻辑） |
 | `redact_yaml.py` | 顶层引导模块与命令行：自动把 `lib/` 加入 `sys.path`，导出 `redact_dump`、`verify_redacted_load`、`validate_paths`、`REDACTED_VALUE`；`python3 redact_yaml.py redact/verify ...` 可直接处理任意文件 |
 | `yaml/__init__.py` | 工作区 `import yaml` 的透明引导（把包搜索路径重定向到 `lib/yaml`），保证任意启动方式都用到扩展版 |
 | `conftest.py` / `sitecustomize.py` | pytest / 解释器启动时的 `lib/` 路径兜底 |
 | `test_redact.py` | 50 个标准库 `unittest` 用例，覆盖全部规格条款（`python3 test_redact.py`） |
+| `test_budget.py` | 56 个展开节点预算回归用例：计数规则、合并夹具、读写共用预算用法（`python3 test_budget.py`） |
 | `demo/config.yaml` | 发件方原始配置（敏感声明、`<<` 合并链、列表下标、容器/标量别名） |
 | `demo/redaction_paths.py` | 发件方与验收方共享的 `PATHS` |
 | `demo/sender.py` | **发件入口用法**：生成 `demo/config.redacted.yaml` 并自检 |
@@ -43,6 +45,9 @@ python3 demo/receiver.py
 
 # 完整测试（49 个用例，不依赖 pytest）
 python3 test_redact.py
+
+# 展开节点预算回归测试（56 个用例，不依赖 pytest）
+python3 test_budget.py
 ```
 
 脚本与测试都会自行把 `lib/` 加入 `sys.path`，在任意当前目录下运行均可；
@@ -176,3 +181,61 @@ cp demo/config.redacted.yaml demo/config.copy.yaml
 保持、列表嵌套下标、bytes 输入）、验收负例（篡改/未加引号标记）、
 发件/验收脚本与顶层 CLI 的子进程端到端，以及引导模块一致性。另对
 400 组随机嵌套文档做过模糊验证（脱敏→验收→幂等→无值漂移，0 失败）。
+
+## 8. 展开节点预算：读写共用 `max_expanded_nodes`
+
+接收方会沿引用逐处检查配置：读、写 YAML 共用同一份展开节点预算。四个
+纯 Python 入口都接受 `max_expanded_nodes=N`：
+
+```python
+import yaml
+
+# 读：单文档 / 多文档流 / 直接使用 SafeLoader
+data = yaml.safe_load(stream, max_expanded_nodes=N)
+docs = list(yaml.safe_load_all(stream, max_expanded_nodes=N))   # 每份文档单独计数
+loader = yaml.SafeLoader(stream, max_expanded_nodes=N)          # get_single_data()/get_data() 都检查
+
+# 写：按实际要输出的 YAML 计数（保留已有别名关系）
+yaml.safe_dump(data, stream=out, max_expanded_nodes=N)
+```
+
+**参数契约**：省略或传 `None` 时行为与原生完全一致；其余值必须是正整数
+（`True`/`False` 虽是 `int` 子类也不接受），否则抛 `ValueError`。
+
+**计数规则**（对每份文档的组合节点图单独计数）：
+
+- 标量、序列、映射各算一个节点，根节点也算；映射的键和值都算；
+- 别名按所指子树在该处展开计数（同一节点被引用几次就展开几次）；
+- 合并键 `<<` 让接收映射计入各来源**递归合并后**的所有键和值，
+  被覆盖的也算；合并键自身、合并序列、来源映射的外层在合并位置不计，
+  来源映射在文档其他位置照常计数；
+- 普通字符串键 `"<<"`（带引号、`str` 标签）照普通键算；
+- 恰好 `N` 个节点可以通过，超过才拒绝。
+
+**失败语义**：遇到超额或展开循环（别名环/合并环）抛 `yaml.YAMLError`。
+被拒绝的文档在加载时不会调用任何已注册的 YAML 构造器，也不返回数据；
+`safe_dump` 一侧则保证 `out.write` 一次都不会被调用（先表示成节点图、
+计数通过后才序列化）。通过预算的加载保留别名身份与合并优先级；
+`safe_load_all` 支持只能向前读的流，按需交付文档，后续文档失败不影响
+已经返回的文档。
+
+**读写一致性**：`safe_dump` 按它实际要输出的 YAML 计数，因此输出用同一
+`N` 读回必然通过预算：
+
+```python
+text = yaml.safe_dump(config, max_expanded_nodes=N)   # 写侧通过
+data = yaml.safe_load(text, max_expanded_nodes=N)     # 同一 N 读回必然通过
+```
+
+**与脱敏搭配**：`yaml.safe_dump(source, redact_paths=paths,
+max_expanded_nodes=N)` 核对的是**脱敏后**的 YAML；
+`yaml.safe_load(stream, require_redacted=paths, max_expanded_nodes=N)`
+则脱敏验收与预算**两项都通过**才返回数据（任一失败都是
+`yaml.YAMLError`）。
+
+需要直接清点某份文档的展开节点数时，可用
+`yaml.count_expanded_nodes(yaml.compose(text, Loader=yaml.SafeLoader))`；
+`test_budget.py` 的 `TestReadWriteBudgetUsage` 给出了完整的收发双方
+共用预算示例（含 `demo/config.redacted.yaml` 端到端：该交付物展开后
+恰好 121 个节点）。
+

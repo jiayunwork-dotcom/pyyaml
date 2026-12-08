@@ -17,6 +17,11 @@ added to the two safe entry points:
 The path contract (see :func:`validate_paths`) is shared by both entry
 points.  Malformed ``paths`` raise :class:`ValueError`; malformed or
 out-of-contract YAML documents raise :class:`yaml.YAMLError`.
+
+Both entry points also accept ``max_expanded_nodes=N`` (see
+:mod:`yaml.budget`): the dump side counts the *redacted* YAML it would
+emit, the load side counts the received document, and in both cases the
+budget check must pass in addition to every redaction rule.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from .error import YAMLError
 from .nodes import MappingNode, ScalarNode, SequenceNode
 from .loader import SafeLoader
 from .dumper import SafeDumper
+from .budget import check_expanded_budget, validate_budget
 
 try:  # Stock PyYAML represents aliases as AliasNode; the bundled tree resolves
     # aliases to shared node objects during composition and has no such class.
@@ -426,15 +432,22 @@ def _serialize_node(root):
     return buffer.getvalue()
 
 
-def redact_dump(source, paths, stream=None):
+def redact_dump(source, paths, stream=None, max_expanded_nodes=None):
     """Redact ``source`` (a YAML string) at ``paths``.
 
     With ``stream is None`` returns the redacted YAML string.  With a text
     ``stream`` writes the result to it and returns ``None``.  Nothing is
     written to ``stream`` unless parsing, validation, path resolution and
     serialization all succeed.
+
+    When ``max_expanded_nodes`` is a positive integer, the *redacted*
+    document -- exactly the YAML that would be emitted -- must fit the
+    expanded-node budget; over-budget output or an expansion cycle raises
+    :class:`yaml.YAMLError` before anything is written.  Invalid budgets
+    raise :class:`ValueError`.
     """
     paths = validate_paths(paths)
+    budget = validate_budget(max_expanded_nodes)
     raw = _coerce_raw(source)
     root = compose_single_document(raw)
     validate_document(root)
@@ -458,6 +471,10 @@ def redact_dump(source, paths, stream=None):
             targets.append((owner, pair))
 
     _apply_redactions(targets)
+    if budget is not None:
+        # The budget applies to the redacted document: the exact YAML the
+        # receiver will expand when reading it back.
+        check_expanded_budget(root, budget)
     output = _serialize_node(root)
 
     if stream is not None:
@@ -470,7 +487,7 @@ def redact_dump(source, paths, stream=None):
 # Recipient-side verification
 # ---------------------------------------------------------------------------
 
-def verify_redacted_load(stream, paths):
+def verify_redacted_load(stream, paths, max_expanded_nodes=None):
     """Verify ``stream`` against ``paths`` and return safe-loaded data.
 
     Every resolved declaration must currently be the exact string
@@ -478,11 +495,18 @@ def verify_redacted_load(stream, paths):
     parameter/navigation defects raise :class:`ValueError` per the shared
     path contract.  On success the document is constructed with the ordinary
     :class:`SafeLoader` (merge expansion and all).
+
+    When ``max_expanded_nodes`` is a positive integer, the document must
+    additionally fit the expanded-node budget -- both checks must pass
+    before any data is returned.  Invalid budgets raise :class:`ValueError`.
     """
     paths = validate_paths(paths)
+    budget = validate_budget(max_expanded_nodes)
     raw = _coerce_raw(stream)
     root = compose_single_document(raw)
     validate_document(root)
+    if budget is not None:
+        check_expanded_budget(root, budget)
 
     for path in paths:
         _owner, pair = resolve_path(root, path)

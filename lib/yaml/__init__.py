@@ -24,6 +24,16 @@ from .redact import (  # noqa: E402
     verify_redacted_load,
 )
 
+# Expanded-node budget (yaml.safe_load / yaml.safe_load_all /
+# yaml.safe_dump and yaml.SafeLoader accept max_expanded_nodes=...); the
+# same counting is shared by the read and write sides and by the
+# redaction entry points above.
+from .budget import (  # noqa: E402
+    check_expanded_budget as check_expanded_budget,
+    count_expanded_nodes as count_expanded_nodes,
+    validate_budget as validate_budget,
+)
+
 import io
 
 #------------------------------------------------------------------------------
@@ -123,7 +133,7 @@ def full_load_all(stream):
     """
     return load_all(stream, FullLoader)
 
-def safe_load(stream, require_redacted=None):
+def safe_load(stream, require_redacted=None, max_expanded_nodes=None):
     """
     Parse the first YAML document in a stream
     and produce the corresponding Python object.
@@ -136,21 +146,52 @@ def safe_load(stream, require_redacted=None):
     whose value is the string ``[REDACTED]``; otherwise ``YAMLError`` is
     raised.  When the argument is omitted or ``None`` the ordinary
     ``safe_load`` behavior is unchanged.
+
+    If ``max_expanded_nodes`` is a positive integer, the document's
+    expanded node count (aliases re-expanded per reference, ``<<`` merges
+    expanded into the receiver) must not exceed it; over-budget documents
+    and expansion cycles raise ``YAMLError`` before any constructor runs.
+    Combined with ``require_redacted`` both checks must pass.  Invalid
+    budgets (non-integers, booleans, values < 1) raise ``ValueError``.
     """
+    budget = validate_budget(max_expanded_nodes)
     if require_redacted is not None:
         from .redact import verify_redacted_load
-        return verify_redacted_load(stream, require_redacted)
-    return load(stream, SafeLoader)
+        return verify_redacted_load(stream, require_redacted,
+                max_expanded_nodes=budget)
+    if budget is None:
+        return load(stream, SafeLoader)
+    loader = SafeLoader(stream, max_expanded_nodes=budget)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
-def safe_load_all(stream):
+def safe_load_all(stream, max_expanded_nodes=None):
     """
     Parse all YAML documents in a stream
     and produce corresponding Python objects.
 
     Resolve only basic YAML tags. This is known
     to be safe for untrusted input.
+
+    If ``max_expanded_nodes`` is a positive integer, every document is
+    budget-checked separately (see :func:`safe_load`).  Documents are
+    delivered on demand from a forward-only stream; a later document's
+    failure does not affect documents already returned.  An invalid
+    budget raises ``ValueError`` immediately.
     """
-    return load_all(stream, SafeLoader)
+    budget = validate_budget(max_expanded_nodes)
+    if budget is None:
+        return load_all(stream, SafeLoader)
+    def _load_all_with_budget():
+        loader = SafeLoader(stream, max_expanded_nodes=budget)
+        try:
+            while loader.check_data():
+                yield loader.get_data()
+        finally:
+            loader.dispose()
+    return _load_all_with_budget()
 
 def unsafe_load(stream):
     """
@@ -278,7 +319,36 @@ def safe_dump_all(documents, stream=None, **kwds):
     """
     return dump_all(documents, stream, Dumper=SafeDumper, **kwds)
 
-def safe_dump(data, stream=None, redact_paths=None, **kwds):
+def _dump_with_budget(data, stream, budget, **kwds):
+    """
+    safe_dump variant enforcing an expanded-node budget.
+
+    The data is first represented into the exact node graph that would be
+    emitted (existing alias relationships included); the graph is counted
+    with the same rules the read side applies to the emitted text, and
+    only then is it serialized.  A rejected document therefore never
+    reaches ``stream.write`` -- not even once.
+    """
+    getvalue = None
+    if stream is None:
+        if kwds.get('encoding') is None:
+            stream = io.StringIO()
+        else:
+            stream = io.BytesIO()
+        getvalue = stream.getvalue
+    dumper = SafeDumper(stream, **kwds)
+    try:
+        node = dumper.represent_data(data)
+        check_expanded_budget(node, budget)
+        dumper.open()
+        dumper.serialize(node)
+        dumper.close()
+    finally:
+        dumper.dispose()
+    if getvalue:
+        return getvalue()
+
+def safe_dump(data, stream=None, redact_paths=None, max_expanded_nodes=None, **kwds):
     """
     Serialize a Python object into a YAML stream.
     Produce only basic YAML tags.
@@ -294,11 +364,23 @@ def safe_dump(data, stream=None, redact_paths=None, **kwds):
 
     When ``redact_paths`` is omitted or ``None`` the ordinary ``safe_dump``
     behavior for Python objects is unchanged.
+
+    Extension: when ``max_expanded_nodes`` is a positive integer, the YAML
+    that would be emitted is counted with the shared expanded-node rules
+    (aliases re-expanded per reference); over-budget data and expansion
+    cycles raise ``YAMLError`` before anything is written to ``stream``.
+    Reading the output back with the same budget passes.  Combined with
+    ``redact_paths`` the *redacted* YAML is what gets counted.  Invalid
+    budgets (non-integers, booleans, values < 1) raise ``ValueError``.
     """
+    budget = validate_budget(max_expanded_nodes)
     if redact_paths is not None:
         from .redact import redact_dump
-        return redact_dump(data, redact_paths, stream=stream)
-    return dump_all([data], stream, Dumper=SafeDumper, **kwds)
+        return redact_dump(data, redact_paths, stream=stream,
+                max_expanded_nodes=budget)
+    if budget is None:
+        return dump_all([data], stream, Dumper=SafeDumper, **kwds)
+    return _dump_with_budget(data, stream, budget, **kwds)
 
 def add_implicit_resolver(tag, regexp, first=None,
         Loader=None, Dumper=Dumper):

@@ -7,6 +7,7 @@ from .parser import *
 from .composer import *
 from .constructor import *
 from .resolver import *
+from .budget import validate_budget
 
 class BaseLoader(Reader, Scanner, Parser, Composer, BaseConstructor, BaseResolver):
 
@@ -30,13 +31,19 @@ class FullLoader(Reader, Scanner, Parser, Composer, FullConstructor, Resolver):
 
 class SafeLoader(Reader, Scanner, Parser, Composer, SafeConstructor, Resolver):
 
-    def __init__(self, stream):
+    def __init__(self, stream, max_expanded_nodes=None):
+        # Validated eagerly: invalid budgets raise ValueError immediately.
+        # When set, get_data()/get_single_data() refuse (with YAMLError)
+        # any document whose expanded node count exceeds the budget before
+        # a single constructor runs.
+        max_expanded_nodes = validate_budget(max_expanded_nodes)
         Reader.__init__(self, stream)
         Scanner.__init__(self)
         Parser.__init__(self)
         Composer.__init__(self)
         SafeConstructor.__init__(self)
         Resolver.__init__(self)
+        self.max_expanded_nodes = max_expanded_nodes
 
 class Loader(Reader, Scanner, Parser, Composer, Constructor, Resolver):
 
